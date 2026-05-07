@@ -30,11 +30,11 @@
   ],
   "metrics": {
     "variant": "weaker",
-    "row_count": 25573,
-    "train_rows": 20458,
-    "test_rows": 5115,
-    "positive_rate": 0.0751182888202401,
-    "roc_auc": 0.909533,
-    "average_precision": 0.492916
+    "row_count": 57538,
+    "train_rows": 46030,
+    "test_rows": 11508,
+    "positive_rate": 0.17485835447877923,
+    "roc_auc": 0.981225,
+    "average_precision": 0.929518
   }
 }

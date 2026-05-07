@@ -23,6 +23,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--dormant-inactivity-days', type=int, default=14)
     parser.add_argument('--churn-inactivity-days', type=int, default=30)
     parser.add_argument('--start-date', default='2023-01-01', help='Anchor calendar date used for DAY=1')
+    parser.add_argument("--conformal-refresh-call-cap", default=None)
+    parser.add_argument("--hierarchical-refresh-call-cap", default=None)
     return parser
 
 

@@ -34,11 +34,15 @@ class ExperimentConfig:
     bootstrap_iterations: int = 1000
     random_state: int = 42
     decision_week_limit: int | None = None
+    conformal_refresh_call_cap: float | None = None
+    hierarchical_refresh_call_cap: float | None = None
     stronger_vs_weaker_latency_days: int = DEFAULT_RETRAIN_LATENCY_FOR_MODEL_COMPARISON
     partial_reopt_score_delta: float = 0.10
     partial_reopt_high_risk_threshold: float = 0.80
     partial_reopt_top_share: float = 0.15
+    refresh_call_cap: float | None = None
     use_learned_dose_response: bool = False
+    data_source: str = 'simulator'
     # ── Conformal Risk Control ──
     conformal_alpha_grid: tuple[float, ...] = (0.05, 0.10, 0.20)
     conformal_min_cal_size: int = 200

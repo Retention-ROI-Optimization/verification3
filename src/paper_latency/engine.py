@@ -324,6 +324,54 @@ def compute_policy_comparison_metrics(
 
 
 
+
+def _refresh_priority(*, stale_aligned: pd.Series, fresh_scores: pd.Series, fresh_features: pd.DataFrame, stale_selection: PolicySelection | None = None) -> pd.Series:
+    stale = pd.to_numeric(stale_aligned, errors='coerce').fillna(0.0)
+    fresh = pd.to_numeric(fresh_scores.reindex(stale.index), errors='coerce').fillna(stale)
+    abs_delta = (fresh - stale).abs()
+    risk_level = np.maximum(fresh.to_numpy(dtype=float), stale.to_numpy(dtype=float))
+    switch = ((fresh >= 0.50) != (stale >= 0.50)).astype(float)
+    priority = pd.Series(abs_delta.to_numpy(dtype=float) * (0.65 + risk_level) + 0.10 * switch, index=stale.index)
+    if 'customer_id' in fresh_features.columns:
+        ff = fresh_features.copy()
+        ff['customer_id'] = pd.to_numeric(ff['customer_id'], errors='coerce').astype('Int64')
+        cols = [c for c in ['monetary_90d','monetary_30d','avg_order_value_90d','frequency_90d','customer_age_days'] if c in ff.columns]
+        if cols:
+            vp = pd.Series(0.0, index=ff.index, dtype=float)
+            for c in cols:
+                vp += normalize(pd.to_numeric(ff[c], errors='coerce').fillna(0.0)).clip(0.0, 1.0)
+            mp = pd.Series(normalize(vp).clip(0,1).to_numpy(dtype=float), index=ff['customer_id'].astype(int)).groupby(level=0).max()
+            priority = priority + 0.08 * mp.reindex(priority.index).fillna(0.0)
+    if stale_selection is not None and len(stale_selection.candidates):
+        cand = stale_selection.candidates[['customer_id','expected_incremental_profit']].copy()
+        cand['customer_id'] = pd.to_numeric(cand['customer_id'], errors='coerce').astype('Int64')
+        cand['expected_incremental_profit'] = pd.to_numeric(cand['expected_incremental_profit'], errors='coerce').fillna(0.0)
+        cand = cand.dropna(subset=['customer_id'])
+        if not cand.empty:
+            mp = cand.groupby(cand['customer_id'].astype(int))['expected_incremental_profit'].max()
+            priority = priority + 0.12 * normalize(mp).reindex(priority.index).fillna(0.0)
+    return pd.to_numeric(priority, errors='coerce').fillna(0.0)
+
+
+def _cap_refresh_ids(candidate_ids: set[int], *, priority: pd.Series, population_size: int, cap_share: float | None) -> set[int]:
+    cleaned = set(pd.Index(list(candidate_ids)).dropna().astype(int).tolist()) if candidate_ids else set()
+    if not cleaned:
+        return set()
+    if cap_share is None:
+        cap_k = len(cleaned)
+    else:
+        cap = max(0.0, min(float(cap_share), 1.0))
+        cap_k = int(np.floor(max(int(population_size), 0) * cap))
+        if cap > 0 and cap_k == 0 and population_size > 0:
+            cap_k = 1
+    if cap_k <= 0:
+        return set()
+    if len(cleaned) <= cap_k:
+        return cleaned
+    ranked = priority.reindex(list(cleaned)).fillna(0.0).sort_values(ascending=False)
+    return set(pd.Index(ranked.index[:cap_k]).astype(int).tolist())
+
+
 def matched_reoptimization_policy(
     *,
     stale_scores: pd.Series,
@@ -425,31 +473,24 @@ def partial_reoptimization(
     use_learned_dose_response: bool = False,
 ) -> tuple[PolicySelection, dict[str, Any]]:
     stale_aligned = stale_scores.reindex(fresh_scores.index).fillna(stale_scores.mean() if len(stale_scores) else 0.5)
-    delta = (fresh_scores - stale_aligned).fillna(0.0)
-    cutoff = float(delta.quantile(max(0.0, 1.0 - float(top_share)))) if len(delta) else float(score_delta_threshold)
-    reopt_mask = (delta >= max(float(score_delta_threshold), cutoff)) | (fresh_scores >= float(high_risk_threshold))
-    reopt_ids = set(delta.index[reopt_mask].astype(int).tolist())
+    fresh_aligned = fresh_scores.reindex(stale_aligned.index).fillna(stale_aligned)
+    abs_delta = (fresh_aligned - stale_aligned).abs().fillna(0.0)
+    moved_enough = abs_delta >= float(score_delta_threshold)
+    high_risk = (fresh_aligned >= float(high_risk_threshold)) | (stale_aligned >= float(high_risk_threshold))
+    candidate_ids = set(pd.Index(stale_aligned.index[moved_enough | high_risk]).astype(int).tolist())
+    priority = _refresh_priority(stale_aligned=stale_aligned, fresh_scores=fresh_aligned, fresh_features=fresh_features, stale_selection=stale_selection)
+    reopt_ids = _cap_refresh_ids(candidate_ids, priority=priority, population_size=len(fresh_aligned), cap_share=top_share)
 
     if not reopt_ids:
-        return stale_selection, {'reoptimized_customers': 0, 'optimization_call_ratio': 0.0, 'regret_recovery_ratio': 0.0}
+        return stale_selection, {'reoptimized_customers': 0, 'optimization_call_ratio': 0.0, 'candidate_customers_before_cap': int(len(candidate_ids)), 'refresh_cap_share': float(top_share), 'method': 'partial', 'reoptimized_customer_ids': []}
 
     refreshed_scores = stale_aligned.copy()
-    refreshed_scores.loc[list(reopt_ids)] = fresh_scores.loc[list(reopt_ids)]
-    partial_selection = run_policy_selection(
-        fresh_features=fresh_features,
-        churn_scores=refreshed_scores,
-        budget=budget,
-        scenario_family=scenario_family,
-        decision_date=decision_date,
-        use_learned_dose_response=use_learned_dose_response,
-    )
+    valid_ids = [cid for cid in reopt_ids if cid in fresh_aligned.index]
+    refreshed_scores.loc[valid_ids] = fresh_aligned.loc[valid_ids]
+    partial_selection = run_policy_selection(fresh_features=fresh_features, churn_scores=refreshed_scores, budget=budget, scenario_family=scenario_family, decision_date=decision_date, use_learned_dose_response=use_learned_dose_response)
     base_value = float(stale_selection.summary['policy_value'])
     partial_value = float(partial_selection.summary['policy_value'])
-    metadata = {
-        'reoptimized_customers': int(len(reopt_ids)),
-        'optimization_call_ratio': round(len(reopt_ids) / max(len(fresh_scores), 1), 6),
-        'value_gain_vs_stale': round(partial_value - base_value, 6),
-    }
+    metadata = {'reoptimized_customers': int(len(valid_ids)), 'optimization_call_ratio': round(len(valid_ids) / max(len(fresh_aligned), 1), 6), 'candidate_customers_before_cap': int(len(candidate_ids)), 'refresh_cap_share': float(top_share), 'value_gain_vs_stale': round(partial_value - base_value, 6), 'method': 'partial', 'reoptimized_customer_ids': sorted(int(x) for x in valid_ids)}
     return partial_selection, metadata
 
 
@@ -485,63 +526,37 @@ def conformal_partial_reoptimization(
     scenario_family: str,
     decision_date: str | pd.Timestamp,
     conformal_q_hat: float,
+    high_risk_threshold: float = 0.80,
+    refresh_call_cap: float | None = None,
     use_learned_dose_response: bool = False,
 ) -> tuple[PolicySelection, dict[str, Any]]:
-    """Selective re-optimization with conformal-calibrated threshold.
-
-    q̂ is the (1−α) quantile of calibration residuals |s_fresh − s_stale|
-    from previous decision weeks.  A customer whose actual score change
-    exceeds q̂ is "abnormally volatile" and therefore refreshed.
-
-    α controls the refresh fraction:
-      small α  →  high q̂  →  few refreshes  (strict)
-      large α  →  low  q̂  →  more refreshes (lenient)
-
-    Unlike a fixed θ, q̂ adapts automatically to the observed score
-    volatility in calibration data, eliminating manual threshold tuning.
-    """
-    stale_aligned = stale_scores.reindex(fresh_scores.index).fillna(
-        stale_scores.mean() if len(stale_scores) else 0.5,
-    )
-
-    # ── score change magnitude ──
-    delta = (fresh_scores - stale_aligned).abs().fillna(0.0)
-
-    # ── conformal threshold: refresh customers whose change exceeds q̂ ──
-    exceedance = delta > conformal_q_hat
-
-    # ── also include high-risk customers whose fresh score is extreme ──
-    high_risk = fresh_scores >= 0.80
-    reopt_mask = exceedance | high_risk
-    reopt_ids = set(stale_aligned.index[reopt_mask].astype(int).tolist())
-
+    stale_aligned = stale_scores.reindex(fresh_scores.index).fillna(stale_scores.mean() if len(stale_scores) else 0.5)
+    fresh_aligned = fresh_scores.reindex(stale_aligned.index).fillna(stale_aligned)
+    delta = (fresh_aligned - stale_aligned).abs().fillna(0.0)
+    candidate_ids = set(pd.Index(stale_aligned.index[(delta > float(conformal_q_hat)) | (fresh_aligned >= float(high_risk_threshold)) | (stale_aligned >= float(high_risk_threshold))]).astype(int).tolist())
+    priority = _refresh_priority(stale_aligned=stale_aligned, fresh_scores=fresh_aligned, fresh_features=fresh_features, stale_selection=stale_selection)
+    reopt_ids = _cap_refresh_ids(candidate_ids, priority=priority, population_size=len(fresh_aligned), cap_share=refresh_call_cap)
     if not reopt_ids:
-        return stale_selection, {
-            'reoptimized_customers': 0,
-            'optimization_call_ratio': 0.0,
-            'conformal_q_hat': round(conformal_q_hat, 6),
-            'method': 'conformal',
-        }
+        return stale_selection, {'reoptimized_customers': 0, 'optimization_call_ratio': 0.0, 'candidate_customers_before_cap': int(len(candidate_ids)), 'refresh_cap_share': None if refresh_call_cap is None else float(refresh_call_cap), 'conformal_q_hat': round(conformal_q_hat, 6), 'method': 'conformal', 'reoptimized_customer_ids': []}
+    refreshed_scores = stale_aligned.copy(); valid_ids = [cid for cid in reopt_ids if cid in fresh_aligned.index]
+    refreshed_scores.loc[valid_ids] = fresh_aligned.loc[valid_ids]
+    selection = run_policy_selection(fresh_features=fresh_features, churn_scores=refreshed_scores, budget=budget, scenario_family=scenario_family, decision_date=decision_date, use_learned_dose_response=use_learned_dose_response)
+    return selection, {'reoptimized_customers': int(len(valid_ids)), 'optimization_call_ratio': round(len(valid_ids) / max(len(fresh_aligned), 1), 6), 'candidate_customers_before_cap': int(len(candidate_ids)), 'refresh_cap_share': None if refresh_call_cap is None else float(refresh_call_cap), 'conformal_q_hat': round(conformal_q_hat, 6), 'method': 'conformal', 'reoptimized_customer_ids': sorted(int(x) for x in valid_ids)}
 
-    refreshed_scores = stale_aligned.copy()
-    valid_ids = [cid for cid in reopt_ids if cid in fresh_scores.index]
-    if valid_ids:
-        refreshed_scores.loc[valid_ids] = fresh_scores.loc[valid_ids]
 
-    selection = run_policy_selection(
-        fresh_features=fresh_features,
-        churn_scores=refreshed_scores,
-        budget=budget,
-        scenario_family=scenario_family,
-        decision_date=decision_date,
-        use_learned_dose_response=use_learned_dose_response,
-    )
-    return selection, {
-        'reoptimized_customers': int(len(valid_ids)),
-        'optimization_call_ratio': round(len(valid_ids) / max(len(fresh_scores), 1), 6),
-        'conformal_q_hat': round(conformal_q_hat, 6),
-        'method': 'conformal',
-    }
+def hierarchical_reoptimization(
+    *, stale_scores: pd.Series, fresh_scores: pd.Series, fresh_features: pd.DataFrame, stale_selection: PolicySelection, budget: int, scenario_family: str, decision_date: str | pd.Timestamp, partial_ids: set[int], conformal_q_hat: float, high_risk_threshold: float = 0.80, refresh_call_cap: float | None = None, use_learned_dose_response: bool = False,
+) -> tuple[PolicySelection, dict[str, Any]]:
+    stale_aligned = stale_scores.reindex(fresh_scores.index).fillna(stale_scores.mean() if len(stale_scores) else 0.5)
+    fresh_aligned = fresh_scores.reindex(stale_aligned.index).fillna(stale_aligned)
+    delta = (fresh_aligned - stale_aligned).abs().fillna(0.0)
+    crc_ids = set(pd.Index(stale_aligned.index[(delta > float(conformal_q_hat)) | (fresh_aligned >= float(high_risk_threshold)) | (stale_aligned >= float(high_risk_threshold))]).astype(int).tolist())
+    union_ids = set(int(x) for x in partial_ids) | crc_ids
+    priority = _refresh_priority(stale_aligned=stale_aligned, fresh_scores=fresh_aligned, fresh_features=fresh_features, stale_selection=stale_selection)
+    reopt_ids = _cap_refresh_ids(union_ids, priority=priority, population_size=len(fresh_aligned), cap_share=refresh_call_cap)
+    selection, meta = matched_reoptimization_policy(stale_scores=stale_aligned, fresh_scores=fresh_aligned, fresh_features=fresh_features, budget=budget, scenario_family=scenario_family, decision_date=decision_date, reopt_ids=reopt_ids, use_learned_dose_response=use_learned_dose_response)
+    meta.update({'candidate_customers_before_cap': int(len(union_ids)), 'partial_candidate_customers': int(len(partial_ids)), 'crc_candidate_customers': int(len(crc_ids)), 'refresh_cap_share': None if refresh_call_cap is None else float(refresh_call_cap), 'conformal_q_hat': round(conformal_q_hat, 6), 'method': 'hierarchical', 'reoptimized_customer_ids': sorted(int(x) for x in reopt_ids)})
+    return selection, meta
 
 
 def select_uncertainty_reopt_ids(

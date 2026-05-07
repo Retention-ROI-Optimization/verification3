@@ -12,6 +12,7 @@ from src.paper_latency.engine import (
     compute_policy_comparison_metrics,
     conformal_partial_reoptimization,
     compute_conformal_quantile,
+    hierarchical_reoptimization,
     matched_reoptimization_policy,
     partial_reoptimization,
     run_policy_selection,
@@ -51,26 +52,21 @@ def _seed_raw_dir(config: ExperimentConfig, seed: int) -> Path:
 
 
 def prepare_simulation_grid(config: ExperimentConfig, *, force: bool = False) -> dict[str, Any]:
-    produced: dict[str, Any] = {'prepared_seeds': [], 'raw_grid_dir': str(config.raw_grid_dir)}
+    produced: dict[str, Any] = {'prepared_seeds': [], 'raw_grid_dir': str(config.raw_grid_dir), 'data_source': config.data_source}
+    names = ['customers.csv','events.csv','orders.csv','state_snapshots.csv','campaign_exposures.csv','treatment_assignments.csv','customer_summary.csv','cohort_retention.csv']
     for seed in config.seeds:
         data_dir = _seed_raw_dir(config, seed)
-        required = [
-            data_dir / 'customers.csv',
-            data_dir / 'events.csv',
-            data_dir / 'orders.csv',
-            data_dir / 'state_snapshots.csv',
-            data_dir / 'campaign_exposures.csv',
-            data_dir / 'treatment_assignments.csv',
-            data_dir / 'customer_summary.csv',
-            data_dir / 'cohort_retention.csv',
-        ]
-        if not force and all(path.exists() for path in required):
-            produced['prepared_seeds'].append({'seed': seed, 'data_dir': str(data_dir), 'status': 'reused'})
+        required = [data_dir / name for name in names]
+        if all(path.exists() for path in required):
+            produced['prepared_seeds'].append({'seed': seed, 'data_dir': str(data_dir), 'status': 'reused-existing'})
             continue
+        if config.data_source == 'existing':
+            missing = [str(path) for path in required if not path.exists()]
+            raise PaperExperimentError('data_source=existing requires a complete raw_grid. Run scripts/prepare_oulad_anonymised_data.py first. Missing: ' + ', '.join(missing[:4]))
         ensure_dir(data_dir)
         sim_config = DEFAULT_CONFIG.with_seed(int(seed))
         run_simulation(config=sim_config, export=True, output_dir=str(data_dir), file_format='csv')
-        produced['prepared_seeds'].append({'seed': seed, 'data_dir': str(data_dir), 'status': 'generated'})
+        produced['prepared_seeds'].append({'seed': seed, 'data_dir': str(data_dir), 'status': 'generated-simulator'})
     write_json(config.result_dir / 'prepare_simulation_grid.json', produced)
     return produced
 
@@ -1041,6 +1037,7 @@ def run_conformal_evaluation(
                                 'partial_relative_loss': round(partial_metrics['relative_loss'], 6),
                                 'partial_policy_value': round(partial_metrics['policy_value'], 6),
                                 'partial_optimization_call_ratio': float(partial_meta['optimization_call_ratio']),
+                                'partial_candidate_customers_before_cap': int(partial_meta.get('candidate_customers_before_cap', 0)),
                                 'partial_full_refresh_value_ratio': round(
                                     _full_refresh_ratio(partial_metrics['policy_value'], fresh_policy.summary['policy_value']), 6,
                                 ),
@@ -1067,6 +1064,12 @@ def run_conformal_evaluation(
                                     scenario_family=family,
                                     decision_date=decision_date,
                                     conformal_q_hat=q_hat,
+                                    high_risk_threshold=config.partial_reopt_high_risk_threshold,
+                                    refresh_call_cap=(
+                                          config.conformal_refresh_call_cap
+                                          if config.conformal_refresh_call_cap is not None
+                                          else config.refresh_call_cap
+                                        ),
                                     use_learned_dose_response=config.use_learned_dose_response,
                                 )
                                 conf_metrics = compute_policy_comparison_metrics(
@@ -1092,6 +1095,24 @@ def run_conformal_evaluation(
                                     _safe_recovery(stale_metrics['missed_at_risk'] - conf_metrics['missed_at_risk'],
                                                    stale_metrics['missed_at_risk']), 6,
                                 )
+                                hier_sel, hier_meta = hierarchical_reoptimization(
+                                    stale_scores=base_scores, fresh_scores=fresh_base_scores, fresh_features=fresh_features, stale_selection=stale_policy, budget=budget, scenario_family=family, decision_date=decision_date, partial_ids=set(partial_meta.get('reoptimized_customer_ids', [])), conformal_q_hat=q_hat, high_risk_threshold=config.partial_reopt_high_risk_threshold, refresh_call_cap=(
+    config.hierarchical_refresh_call_cap
+    if config.hierarchical_refresh_call_cap is not None
+    else config.refresh_call_cap
+), use_learned_dose_response=config.use_learned_dose_response,
+                                )
+                                hier_metrics = compute_policy_comparison_metrics(fresh_selection=fresh_policy, candidate_selection=hier_sel, latency_days=latency)
+                                row['hierarchical_target_overlap'] = round(hier_metrics['target_overlap'], 6)
+                                row['hierarchical_missed_at_risk'] = round(hier_metrics['missed_at_risk'], 6)
+                                row['hierarchical_window_miss_rate'] = round(hier_metrics['window_miss_rate'], 6)
+                                row['hierarchical_relative_loss'] = round(hier_metrics['relative_loss'], 6)
+                                row['hierarchical_policy_value'] = round(hier_metrics['policy_value'], 6)
+                                row['hierarchical_optimization_call_ratio'] = float(hier_meta['optimization_call_ratio'])
+                                row['hierarchical_candidate_customers_before_cap'] = int(hier_meta.get('candidate_customers_before_cap', 0))
+                                row['hierarchical_full_refresh_value_ratio'] = round(_full_refresh_ratio(hier_metrics['policy_value'], fresh_policy.summary['policy_value']), 6)
+                                row['hierarchical_to_recovery'] = round(_safe_recovery(hier_metrics['target_overlap'] - stale_metrics['target_overlap'], 1.0 - stale_metrics['target_overlap']), 6)
+                                row['hierarchical_mar_recovery'] = round(_safe_recovery(stale_metrics['missed_at_risk'] - hier_metrics['missed_at_risk'], stale_metrics['missed_at_risk']), 6)
                                 row['conformal_has_calibration'] = True
                             else:
                                 row['conformal_has_calibration'] = False
